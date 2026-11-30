@@ -11,6 +11,17 @@ MAX_INPUT_CHARS = 40_000  # keep prompts within a safe context-window budget
 
 logger = logging.getLogger(__name__)
 
+ANSWER_SYSTEM_PROMPT = (
+    "You answer questions about the user's documents.\n"
+    "- Take every fact ONLY from the sources in the latest message. If they do not "
+    "contain enough information, say so clearly instead of guessing.\n"
+    "- Cite sources like [Source 1]. Source numbers refer only to the sources in the "
+    "latest message, never to earlier messages.\n"
+    "- Earlier messages are conversation context. If the user asks you to rewrite, "
+    "shorten, expand, translate or reformat your previous answer, do that using the "
+    "previous answer itself and keep its facts."
+)
+
 class LLMProvider(Protocol):
     def summarize(self, text: str) -> str: ...
     def condense_question(self, history: list[dict], question: str) -> str: ...
@@ -93,20 +104,13 @@ class AnthropicLLMProvider:
             message = self._client.messages.create(
                 model=settings.llm_answer_model,
                 max_tokens=1500,
+                system=ANSWER_SYSTEM_PROMPT,
                 messages=[
                     *(history or []),
                     {
                         "role": "user",
-                        "content": (
-                            "Earlier messages are conversation context only; [Source N] numbers refer only to the sources below."
-                            "Answer the question using ONLY the information in the sources "
-                            "below. If the sources don't contain enough information to answer, "
-                            "say so clearly rather than guessing. When you use information from "
-                            "a source, reference it by its number, like [Source 1].\n\n"
-                            f"Sources:\n\n{context}\n\n"
-                            f"Question: {question}"
-                        ),
-                    }
+                        "content": f"Sources:\n\n{context}\n\nQuestion: {question}",
+                    },
                 ],
             )
         except anthropic.APIError as e:
@@ -114,7 +118,14 @@ class AnthropicLLMProvider:
             raise RuntimeError(
                 "The AI service is temporarily unavailable. Please try again later."
             ) from e
-        return message.content[0].text
+
+        text = message.content[0].text
+        if message.stop_reason == "max_tokens":
+            text += (
+                "\n\n(The answer was cut off because it reached the length limit. "
+                "Ask me to continue or to focus on one part.)"
+            )
+        return text
 
 _llm_provider: LLMProvider = AnthropicLLMProvider()
 
