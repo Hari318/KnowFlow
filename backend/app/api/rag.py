@@ -20,7 +20,7 @@ from app.services.llm import LLMProvider, get_llm_provider
 from app.core.config import settings
 from app.services.rate_limit import check_rate_limit
 from app.api.ai_guard import require_ai_access
-from app.services.hybrid import reciprocal_rank_fusion
+from app.services.rag_pipeline import retrieve
 import logging
 
 logger = logging.getLogger(__name__)
@@ -53,15 +53,6 @@ def _clean_history(items) -> list[dict]:
     if cleaned and cleaned[-1]["role"] == "user":
         cleaned.pop()
     return cleaned
-
-def _rerank_results(embeddings, query: str, results: list, top_k: int) -> list:
-    """Reorder vector-search hits with the reranker; fall back to vector order on any failure."""
-    try:
-        order = embeddings.rerank(query, [chunk.content for chunk, _ in results], top_k)
-    except Exception:
-        logger.warning("rerank failed, using vector order", exc_info=True)
-        return results[:top_k]
-    return [results[i] for i in order]
 
 @router.post("", response_model=AskResponse, dependencies=[Depends(require_ai_access)])
 def ask_workspace(
@@ -97,20 +88,20 @@ def ask_workspace(
     except RuntimeError as e:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
 
-    final_k = 10 if payload.document_id else 8
-    if payload.document_id:
-        candidates_k = settings.whole_doc_max_chunks + 1
-    elif settings.rerank_enabled or settings.hybrid_enabled:
-        candidates_k = settings.rerank_candidates
-    else:
-        candidates_k = final_k
-
-    vector_results = chunk_repo.search_similar(
-        workspace_id, query_vector, limit=candidates_k,
-        collection_id=payload.collection_id, document_id=payload.document_id,
+    retrieval = retrieve(
+        workspace_id=workspace_id,
+        search_query=search_query,
+        query_vector=query_vector,
+        chunk_repo=chunk_repo,
+        embeddings=embeddings,
+        collection_id=payload.collection_id,
+        document_id=payload.document_id,
     )
 
-    if not vector_results:
+    if retrieval.refused:
+        return AskResponse(answer=NO_RELEVANT_ANSWER, sources=[])
+
+    if not retrieval.results:
         scoped = payload.collection_id or payload.document_id
         raise HTTPException(
             status_code=404,
@@ -122,52 +113,7 @@ def ask_workspace(
             ),
         )
 
-    # vector results come back ordered by distance, so the first one is the best match
-    best_similarity = 1 - vector_results[0][1]
-    whole_doc = bool(payload.document_id) and len(vector_results) <= settings.whole_doc_max_chunks
-    logger.info(
-        "ask best_similarity=%.3f chunks=%d whole_doc=%s",
-        best_similarity, len(vector_results), whole_doc,
-    )
-
-    if whole_doc:
-        results = vector_results  # small document: send every chunk, ranking can only lose information
-    else:
-        if best_similarity < settings.min_similarity:
-            # weak vector match: only continue if some chunk contains ALL the query words
-            exact_hit = settings.hybrid_enabled and bool(
-                chunk_repo.search_keyword(
-                    workspace_id, search_query, query_vector, limit=1,
-                    collection_id=payload.collection_id, document_id=payload.document_id,
-                    match_all=True,
-                )
-            )
-            if not exact_hit:
-                return AskResponse(answer=NO_RELEVANT_ANSWER, sources=[])
-            logger.info("gate bypassed by exact keyword match")
-
-        results = vector_results
-        if settings.hybrid_enabled:
-            keyword_results = chunk_repo.search_keyword(
-                workspace_id, search_query, query_vector,
-                limit=settings.rerank_candidates,
-                collection_id=payload.collection_id, document_id=payload.document_id,
-            )
-            results = reciprocal_rank_fusion([vector_results, keyword_results])[
-                : settings.rerank_candidates
-            ]
-            logger.warning(
-                "hybrid vector=%d keyword=%d fused=%d",
-                len(vector_results), len(keyword_results), len(results),
-            )
-        if settings.rerank_enabled and len(results) > 1:
-            results = _rerank_results(embeddings, search_query, results, final_k)
-        else:
-            results = results[:final_k]
-
-    if payload.document_id:
-        # single document: present chunks in reading order
-        results = sorted(results, key=lambda r: r[0].chunk_index)
+    results = retrieval.results
 
     context_texts = [chunk.content for chunk, _ in results]
 
