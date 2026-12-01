@@ -35,6 +35,10 @@ from app.services.embeddings import EmbeddingProvider, get_embedding_provider
 from app.core.config import settings
 from app.services.rate_limit import check_rate_limit
 from app.api.ai_guard import (require_ai_access, ai_block_reason)
+from pydantic import ValidationError
+
+from app.schemas.extraction import ExtractionOut, ExtractionResult
+from app.services.extraction import extraction_to_markdown
 
 router = APIRouter(
     prefix="/workspaces/{workspace_id}/collections/{collection_id}/documents",
@@ -90,6 +94,22 @@ def _index_document(
         ]
     )
     return len(chunks_text)
+
+def _read_document_text(document: Document, storage: StorageBackend) -> str:
+    import httpx
+
+    response = httpx.get(storage.download_url(document.storage_key), timeout=30)
+    response.raise_for_status()
+    try:
+        text = extract_text(response.content, document.file_type)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    if not text.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No extractable text found in this document",
+        )
+    return text
 
 @router.post("", response_model=DocumentOut, status_code=status.HTTP_201_CREATED)
 async def upload_document(
@@ -452,3 +472,49 @@ def ingest_document(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
 
     return {"chunks_created": chunks_created}
+
+@router.post(
+    "/{document_id}/extract",
+    response_model=ExtractionOut,
+    dependencies=[Depends(require_ai_access)],
+)
+def extract_document(
+    workspace_id: uuid.UUID,
+    collection_id: uuid.UUID,
+    document_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_backend),
+    repo: DocumentRepository = Depends(_get_repo),
+    llm: LLMProvider = Depends(get_llm_provider),
+):
+    get_owned_collection(workspace_id, collection_id, current_user, db)
+    check_rate_limit("extract", str(current_user.id), 20, 3600)
+
+    document = repo.get_by_id(document_id)
+    if document is None or document.collection_id != collection_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+
+    text = _read_document_text(document, storage)
+
+    try:
+        raw = llm.extract_structured(text)
+    except RuntimeError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+
+    try:
+        result = ExtractionResult.model_validate(raw)
+    except ValidationError:
+        logger.warning("Extraction result failed validation for document %s", document.id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The AI returned an unreadable result. Please try again.",
+        )
+
+    return ExtractionOut(
+        **result.model_dump(),
+        markdown=extraction_to_markdown(document.name, result),
+        truncated=len(text) > settings.extract_max_input_chars,
+        analysed_chars=min(len(text), settings.extract_max_input_chars),
+        total_chars=len(text),
+    )
