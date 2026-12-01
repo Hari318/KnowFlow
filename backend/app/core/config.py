@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     llm_answer_model: str = "claude-haiku-4-5-20251001"
     llm_summary_model: str = "claude-sonnet-4-5"
 
+    llm_extract_model: str = "claude-haiku-4-5-20251001"  # cheap; forced tool schema keeps output structured
+    extract_max_input_chars: int = 120_000  # only this much of a document is analysed
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
