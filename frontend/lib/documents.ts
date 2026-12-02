@@ -131,3 +131,38 @@ export function ingestDocument(workspaceId: string, collectionId: string, docume
     { method: "POST" }
   );
 }
+
+export interface ExtractedTask {
+  title: string;
+  due_date: string | null;
+  owner: string | null;
+}
+
+export interface ExtractedDate {
+  date: string;
+  description: string;
+}
+
+export interface ExtractedEntity {
+  name: string;
+  type: string;
+  context: string | null;
+}
+
+export interface Extraction {
+  tasks: ExtractedTask[];
+  requirements: string[];
+  key_dates: ExtractedDate[];
+  entities: ExtractedEntity[];
+  markdown: string;
+  truncated: boolean;
+  analysed_chars: number;
+  total_chars: number;
+}
+
+export function extractDocument(workspaceId: string, collectionId: string, documentId: string) {
+  return apiFetch<Extraction>(
+    `/workspaces/${workspaceId}/collections/${collectionId}/documents/${documentId}/extract`,
+    { method: "POST" }
+  );
+}

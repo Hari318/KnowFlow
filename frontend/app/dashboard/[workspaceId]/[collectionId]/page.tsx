@@ -19,8 +19,10 @@ import {getUploadLimits, UploadLimits} from "@/lib/config";
 import {PreviewModal} from "@/components/PreviewModal";
 import {Input} from "@/components/Input";
 import {Modal} from "@/components/Modal";
-import {Eye, Download, Pencil, RefreshCw, Sparkles, History, MessageSquare, Trash2, Database, CheckCircle2} from "lucide-react";
+import {Eye, Download, Pencil, RefreshCw, Sparkles, History, MessageSquare, Trash2, Database, CheckCircle2, ListChecks} from "lucide-react";
 import {summarizeDocument, ingestDocument} from "@/lib/documents";
+import {extractDocument, Extraction} from "@/lib/documents";
+import {createNote} from "@/lib/notes";
 
 export default function CollectionDetailPage() {
     const {workspaceId, collectionId} = useParams<{
@@ -51,6 +53,10 @@ export default function CollectionDetailPage() {
 
     const [indexingId, setIndexingId] = useState<string | null>(null);
     const [indexMessage, setIndexMessage] = useState<string | null>(null);
+
+    const [extractingId, setExtractingId] = useState<string | null>(null);
+    const [extractResult, setExtractResult] = useState<{ doc: Document; data: Extraction } | null>(null);
+    const [savingNote, setSavingNote] = useState(false);
 
     function loadDocuments(searchTerm?: string) {
         listDocuments(workspaceId, collectionId, searchTerm)
@@ -220,6 +226,35 @@ export default function CollectionDetailPage() {
         }
     }
 
+    async function handleExtract(doc: Document) {
+        setExtractingId(doc.id);
+        setUploadError(null);
+        try {
+            const data = await extractDocument(workspaceId, collectionId, doc.id);
+            setExtractResult({doc, data});
+        } catch (err) {
+            setUploadError(err instanceof Error ? err.message : "Extraction failed");
+        } finally {
+            setExtractingId(null);
+        }
+    }
+
+    async function handleSaveExtractionAsNote() {
+        if (!extractResult) return;
+        setSavingNote(true);
+        try {
+            const note = await createNote(
+                workspaceId,
+                `Extracted: ${extractResult.doc.name}`.slice(0, 255),
+                extractResult.data.markdown
+            );
+            router.push(`/dashboard/${workspaceId}/notes/${note.id}`);
+        } catch (err) {
+            setUploadError(err instanceof Error ? err.message : "Could not save note");
+            setSavingNote(false);
+        }
+    }
+
     if (error) return <p className="text-danger">{error}</p>;
     if (!collection) return <p className="text-muted">Loading...</p>;
 
@@ -348,6 +383,17 @@ export default function CollectionDetailPage() {
                             </Button>
                             {summarizingId === doc.id && (
                                 <span className="text-xs text-muted self-center">Summarizing...</span>
+                            )}
+                            <Button
+                                variant="secondary"
+                                title="Extract tasks, dates and entities"
+                                disabled={extractingId === doc.id}
+                                onClick={() => handleExtract(doc)}
+                            >
+                                <ListChecks size={16}/>
+                            </Button>
+                            {extractingId === doc.id && (
+                                <span className="text-xs text-muted self-center">Extracting...</span>
                             )}
                             {!doc.is_indexed && (
                                 <>
@@ -487,6 +533,97 @@ export default function CollectionDetailPage() {
 
                         return <p key={i}>{trimmed}</p>;
                     })}
+                </div>
+            </Modal>
+            <Modal open={extractResult !== null} onClose={() => setExtractResult(null)} size="lg">
+                <h2 className="text-lg font-medium text-foreground mb-2 break-words">
+                    Extracted — {extractResult?.doc.name}
+                </h2>
+
+                {extractResult?.data.truncated && (
+                    <p className="text-xs text-amber-400 mb-4">
+                        Only the first {extractResult.data.analysed_chars.toLocaleString()} of{" "}
+                        {extractResult.data.total_chars.toLocaleString()} characters were analysed (
+                        {Math.round(
+                            (extractResult.data.analysed_chars / extractResult.data.total_chars) * 100
+                        )}
+                        %). Items from the rest of the document are not included.
+                    </p>
+                )}
+
+                <div className="max-h-[60vh] overflow-auto text-sm text-foreground space-y-5">
+                    {extractResult && extractResult.data.tasks.length > 0 && (
+                        <section>
+                            <h3 className="font-medium mb-1">Tasks ({extractResult.data.tasks.length})</h3>
+                            <ul className="space-y-1">
+                                {extractResult.data.tasks.map((t, i) => (
+                                    <li key={i}>
+                                        ☐ {t.title}
+                                        {(t.due_date || t.owner) && (
+                                            <span className="text-muted">
+                                    {" "}({[t.due_date && `due ${t.due_date}`, t.owner && `owner: ${t.owner}`]
+                                                .filter(Boolean).join(", ")})
+                                </span>
+                                        )}
+                                    </li>
+                                ))}
+                            </ul>
+                        </section>
+                    )}
+
+                    {extractResult && extractResult.data.requirements.length > 0 && (
+                        <section>
+                            <h3 className="font-medium mb-1">Requirements
+                                ({extractResult.data.requirements.length})</h3>
+                            <ul className="space-y-1">
+                                {extractResult.data.requirements.map((r, i) => (
+                                    <li key={i} className="flex gap-2">
+                                        <span className="text-accent">•</span><span>{r}</span>
+                                    </li>
+                                ))}
+                            </ul>
+                        </section>
+                    )}
+
+                    {extractResult && extractResult.data.key_dates.length > 0 && (
+                        <section>
+                            <h3 className="font-medium mb-1">Key dates</h3>
+                            <ul className="space-y-1">
+                                {extractResult.data.key_dates.map((d, i) => (
+                                    <li key={i}><strong>{d.date}</strong> — {d.description}</li>
+                                ))}
+                            </ul>
+                        </section>
+                    )}
+
+                    {extractResult && extractResult.data.entities.length > 0 && (
+                        <section>
+                            <h3 className="font-medium mb-1">People, organisations and more</h3>
+                            <ul className="space-y-1">
+                                {extractResult.data.entities.map((e, i) => (
+                                    <li key={i}>
+                                        {e.name} <span className="text-muted">({e.type})</span>
+                                        {e.context && <span className="text-muted"> — {e.context}</span>}
+                                    </li>
+                                ))}
+                            </ul>
+                        </section>
+                    )}
+
+                    {extractResult &&
+                        !extractResult.data.tasks.length &&
+                        !extractResult.data.requirements.length &&
+                        !extractResult.data.key_dates.length &&
+                        !extractResult.data.entities.length && (
+                            <p className="text-muted">Nothing to extract from this document.</p>
+                        )}
+                </div>
+
+                <div className="flex justify-end gap-2 mt-4">
+                    <Button variant="secondary" onClick={() => setExtractResult(null)}>Close</Button>
+                    <Button disabled={savingNote} onClick={handleSaveExtractionAsNote}>
+                        {savingNote ? "Saving..." : "Save as note"}
+                    </Button>
                 </div>
             </Modal>
         </div>
