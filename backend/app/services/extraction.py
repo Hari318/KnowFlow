@@ -20,8 +20,17 @@ from app.schemas.extraction import (
 logger = logging.getLogger(__name__)
 
 
-def extraction_to_markdown(document_name: str, result: ExtractionResult) -> str:
+def extraction_to_markdown(
+    document_name: str,
+    result: ExtractionResult,
+    warnings: list[str] | None = None,
+) -> str:
     lines: list[str] = [f"# Extracted from {document_name}", ""]
+    for warning in warnings or []:
+        lines.append(f"> ⚠️ {warning}")
+    if warnings:
+        lines.append("")
+    header_len = len(lines)
 
     if result.tasks:
         lines.append("## Tasks")
@@ -52,7 +61,7 @@ def extraction_to_markdown(document_name: str, result: ExtractionResult) -> str:
             lines.append(f"- {e.name} ({e.type}){context}")
         lines.append("")
 
-    if len(lines) == 2:
+    if len(lines) == header_len:
         lines.append("Nothing to extract from this document.")
 
     return "\n".join(lines).rstrip() + "\n"

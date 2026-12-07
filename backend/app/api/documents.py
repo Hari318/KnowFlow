@@ -40,6 +40,8 @@ from app.schemas.extraction import ExtractionOut, JobStarted
 from app.services.extraction import extraction_to_markdown, extract_full_document
 from app.db.database import SessionLocal
 from app.services.jobs import create_job, update_job
+from app.models.note import Note
+from app.models.collection import Collection
 
 router = APIRouter(
     prefix="/workspaces/{workspace_id}/collections/{collection_id}/documents",
@@ -112,8 +114,16 @@ def _read_document_text(document: Document, storage: StorageBackend) -> str:
         )
     return text
 
-def run_extraction_job(job_id: str, document_id, document_name: str, llm, storage) -> None:
-    # The request's DB session is closed once the reply is sent, so open our own.
+def run_extraction_job(
+    job_id: str,
+    document_id,
+    document_name: str,
+    collection_id,
+    workspace_id,
+    user_id,
+    llm,
+    storage,
+) -> None:
     db = SessionLocal()
     try:
         update_job(job_id, status="running")
@@ -127,18 +137,38 @@ def run_extraction_job(job_id: str, document_id, document_name: str, llm, storag
             llm,
             on_progress=lambda done, total: update_job(job_id, done=done, total=total),
         )
-        out = ExtractionOut(
-            **full.result.model_dump(),
-            markdown=extraction_to_markdown(document_name, full.result),
-            truncated=full.truncated,
-            analysed_chars=full.analysed_chars,
-            total_chars=len(text),
-            sections_total=full.sections_total,
-            sections_failed=full.sections_failed,
-            items_truncated=full.items_truncated,
+
+        warnings: list[str] = []
+        if full.truncated:
+            pct = round(full.analysed_chars / max(len(text), 1) * 100)
+            warnings.append(f"Only the first {pct}% of this document was analysed.")
+        if full.sections_failed:
+            warnings.append(
+                f"{full.sections_failed} of {full.sections_total} sections could not be read, "
+                "so some items may be missing."
+            )
+        if full.items_truncated:
+            warnings.append(
+                "More than 100 items were found in at least one list; "
+                "only the first 100 of each are shown."
+            )
+
+        collection = db.get(Collection, collection_id)
+        collection_name = collection.name if collection else "a collection"
+
+        note = Note(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            title=f"Extracted: {document_name}"[:255],
+            content=extraction_to_markdown(document_name, full.result, warnings),
+            badge=f"Extract of {document_name} from {collection_name}"[:255],
         )
-        update_job(job_id, status="done", result=out.model_dump(mode="json"))
-    except HTTPException as e:       # e.g. "no readable text" from _read_document_text
+        db.add(note)
+        db.commit()
+        db.refresh(note)
+
+        update_job(job_id, status="done", result={"note_id": str(note.id), "title": note.title})
+    except HTTPException as e:
         update_job(job_id, status="failed", error=str(e.detail))
     except RuntimeError as e:
         update_job(job_id, status="failed", error=str(e))
@@ -536,6 +566,14 @@ def extract_document(
 
     job_id = create_job("extract", str(current_user.id))
     background_tasks.add_task(
-        run_extraction_job, job_id, document.id, document.name, llm, storage
+        run_extraction_job,
+        job_id,
+        document.id,
+        document.name,
+        collection_id,
+        workspace_id,
+        current_user.id,
+        llm,
+        storage,
     )
     return JobStarted(job_id=job_id)
