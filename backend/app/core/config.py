@@ -34,7 +34,9 @@ class Settings(BaseSettings):
     ask_limit_per_minute: int = 5
     ask_limit_per_hour: int = 30
     max_question_chars: int = 1000
-    max_index_chars: int = 500_000
+    max_index_chars: int = 2_000_000
+    auto_index_max_bytes: int = 1_000_000  # bigger uploads are indexed via the Index button
+    index_batch_size: int = 64
     auth_limit_per_ip_per_hour: int = 30
 
     ai_enabled: bool = True

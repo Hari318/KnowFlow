@@ -22,7 +22,8 @@ import {Modal} from "@/components/Modal";
 import {Eye, Download, Pencil, RefreshCw, Sparkles, History, MessageSquare, Trash2, Database, CheckCircle2, ListChecks} from "lucide-react";
 import {summarizeDocument, ingestDocument} from "@/lib/documents";
 import {extractDocument} from "@/lib/documents";
-import {getJob} from "@/lib/jobs";
+import {waitForJob} from "@/lib/jobs";
+import {JobProgress} from "@/components/JobProgress";
 
 export default function CollectionDetailPage() {
     const {workspaceId, collectionId} = useParams<{
@@ -53,6 +54,7 @@ export default function CollectionDetailPage() {
 
     const [indexingId, setIndexingId] = useState<string | null>(null);
     const [indexMessage, setIndexMessage] = useState<string | null>(null);
+    const [indexProgress, setIndexProgress] = useState<{ done: number; total: number } | null>(null);
 
     const [extractingId, setExtractingId] = useState<string | null>(null);
 
@@ -221,21 +223,6 @@ export default function CollectionDetailPage() {
         }
     }
 
-    async function handleIndex(doc: Document) {
-        setIndexingId(doc.id);
-        setUploadError(null);
-        setIndexMessage(null);
-        try {
-            const {chunks_created} = await ingestDocument(workspaceId, collectionId, doc.id);
-            setIndexMessage(`"${doc.name}" is ready for Ask AI (${chunks_created} chunks indexed).`);
-            loadDocuments(search || undefined);
-        } catch (err) {
-            setUploadError(err instanceof Error ? err.message : "Indexing failed");
-        } finally {
-            setIndexingId(null);
-        }
-    }
-
     async function handleExtract(doc: Document) {
         setUploadError(null);
         setExtractNotice(null);
@@ -243,22 +230,12 @@ export default function CollectionDetailPage() {
         setExtractProgress({done: 0, total: 0});
         try {
             const {job_id} = await extractDocument(workspaceId, collectionId, doc.id);
-            const startedAt = Date.now();
-            while (pageActive.current) {
-                await new Promise((resolve) => setTimeout(resolve, 2000));
-                const job = await getJob<{ note_id: string }>(job_id);
-                setExtractProgress({done: job.done, total: job.total});
-                if (job.status === "done" && job.result) {
-                    setExtractNotice({noteId: job.result.note_id, docName: doc.name});
-                    break;
-                }
-                if (job.status === "failed") {
-                    throw new Error(job.error || "Extraction failed");
-                }
-                if (Date.now() - startedAt > 15 * 60 * 1000) {
-                    throw new Error("Extraction is taking too long. Please try again.");
-                }
-            }
+            const result = await waitForJob<{ note_id: string }>(
+                job_id,
+                (done, total) => setExtractProgress({done, total}),
+                () => pageActive.current
+            );
+            if (result) setExtractNotice({noteId: result.note_id, docName: doc.name});
         } catch (err) {
             if (pageActive.current) {
                 setUploadError(err instanceof Error ? err.message : "Extraction failed");
@@ -271,11 +248,43 @@ export default function CollectionDetailPage() {
         }
     }
 
+    async function handleIndex(doc: Document) {
+        setUploadError(null);
+        setIndexMessage(null);
+        setIndexingId(doc.id);
+        setIndexProgress({done: 0, total: 0});
+        try {
+            const {job_id} = await ingestDocument(workspaceId, collectionId, doc.id);
+            const result = await waitForJob<{ chunks_created: number }>(
+                job_id,
+                (done, total) => setIndexProgress({done, total}),
+                () => pageActive.current
+            );
+            if (result) {
+                setIndexMessage(`"${doc.name}" is ready for Ask AI (${result.chunks_created} chunks indexed).`);
+                loadDocuments(search || undefined);
+            }
+        } catch (err) {
+            if (pageActive.current) {
+                setUploadError(err instanceof Error ? err.message : "Indexing failed");
+            }
+        } finally {
+            if (pageActive.current) {
+                setIndexingId(null);
+                setIndexProgress(null);
+            }
+        }
+    }
+
     if (error) return <p className="text-danger">{error}</p>;
     if (!collection) return <p className="text-muted">Loading...</p>;
     const extractPercent =
     extractProgress && extractProgress.total > 0
         ? Math.round((extractProgress.done / extractProgress.total) * 100)
+        : 0;
+    const indexPercent =
+    indexProgress && indexProgress.total > 0
+        ? Math.round((indexProgress.done / indexProgress.total) * 100)
         : 0;
 
     return (
@@ -396,22 +405,19 @@ export default function CollectionDetailPage() {
                                 {new Date(doc.created_at).toLocaleDateString()}
                             </p>
                             {extractingId === doc.id && (
-                                <div className="mt-2 flex items-center gap-2">
-                                    <div className="h-1.5 w-48 overflow-hidden rounded-full bg-muted/30">
-                                        <div
-                                            className={`h-full rounded-full bg-accent transition-all duration-500 ${
-                                                extractPercent === 0 ? "animate-pulse" : ""
-                                            }`}
-                                            style={{width: `${Math.max(extractPercent, 6)}%`}}
-                                        />
-                                    </div>
-                                    <span className="text-xs text-muted">
-                                        {extractPercent === 0
-                                            ? "Starting..."
-                                            : `Extracting... ${extractPercent}%`}{" "}
-                                            · you can leave this page, the result will appear in your notes
-                                    </span>
-                                </div>
+                                <JobProgress
+                                    percent={extractPercent}
+                                    label={
+                                        (extractPercent === 0 ? "Starting..." : `Extracting... ${extractPercent}%`) +
+                                        " · you can leave this page, the result will appear in your notes"
+                                    }
+                                />
+                            )}
+                            {indexingId === doc.id && (
+                                <JobProgress
+                                    percent={indexPercent}
+                                    label={indexPercent === 0 ? "Starting..." : `Indexing... ${indexPercent}%`}
+                                />
                             )}
                         </div>
                         <div className="flex gap-2">
@@ -443,19 +449,14 @@ export default function CollectionDetailPage() {
                             </Button>
 
                             {!doc.is_indexed && (
-                                <>
-                                    <Button
-                                        variant="secondary"
-                                        title="Not searchable by AI yet — click to index"
-                                        disabled={indexingId === doc.id}
-                                        onClick={() => handleIndex(doc)}
-                                    >
-                                        <Database size={16}/>
-                                    </Button>
-                                    {indexingId === doc.id && (
-                                        <span className="text-xs text-muted self-center">Indexing...</span>
-                                    )}
-                                </>
+                                <Button
+                                    variant="secondary"
+                                    title="Not searchable by AI yet — click to index"
+                                    disabled={indexingId !== null}
+                                    onClick={() => handleIndex(doc)}
+                                >
+                                    <Database size={16}/>
+                                </Button>
                             )}
                             {doc.is_indexed && (
                                 <Button
