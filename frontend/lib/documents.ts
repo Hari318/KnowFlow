@@ -158,10 +158,13 @@ export interface Extraction {
   truncated: boolean;
   analysed_chars: number;
   total_chars: number;
+  sections_total: number;
+  sections_failed: number;
+  items_truncated: boolean;
 }
 
 export function extractDocument(workspaceId: string, collectionId: string, documentId: string) {
-  return apiFetch<Extraction>(
+  return apiFetch<{ job_id: string }>(
     `/workspaces/${workspaceId}/collections/${collectionId}/documents/${documentId}/extract`,
     { method: "POST" }
   );
