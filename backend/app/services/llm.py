@@ -208,6 +208,7 @@ class AnthropicLLMProvider:
             message = self._client.messages.create(
                 model=settings.llm_extract_model,
                 max_tokens=6000,
+                timeout=180.0,
                 system=EXTRACT_SYSTEM_PROMPT,
                 tools=[EXTRACT_TOOL],
                 tool_choice={"type": "tool", "name": "record_extraction"},
