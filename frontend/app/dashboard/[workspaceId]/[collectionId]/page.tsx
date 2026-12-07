@@ -23,6 +23,7 @@ import {Eye, Download, Pencil, RefreshCw, Sparkles, History, MessageSquare, Tras
 import {summarizeDocument, ingestDocument} from "@/lib/documents";
 import {extractDocument, Extraction} from "@/lib/documents";
 import {createNote} from "@/lib/notes";
+import {getJob} from "@/lib/jobs";
 
 export default function CollectionDetailPage() {
     const {workspaceId, collectionId} = useParams<{
@@ -57,6 +58,16 @@ export default function CollectionDetailPage() {
     const [extractingId, setExtractingId] = useState<string | null>(null);
     const [extractResult, setExtractResult] = useState<{ doc: Document; data: Extraction } | null>(null);
     const [savingNote, setSavingNote] = useState(false);
+
+    const [extractProgress, setExtractProgress] = useState<{ done: number; total: number } | null>(null);
+    const pageActive = useRef(true);
+
+    useEffect(() => {
+        pageActive.current = true;
+        return () => {
+            pageActive.current = false; // stop polling if the user leaves the page
+        };
+    }, []);
 
     function loadDocuments(searchTerm?: string) {
         listDocuments(workspaceId, collectionId, searchTerm)
@@ -228,14 +239,31 @@ export default function CollectionDetailPage() {
 
     async function handleExtract(doc: Document) {
         setExtractingId(doc.id);
+        setExtractProgress({done: 0, total: 0});
         setUploadError(null);
         try {
-            const data = await extractDocument(workspaceId, collectionId, doc.id);
-            setExtractResult({doc, data});
+            const {job_id} = await extractDocument(workspaceId, collectionId, doc.id);
+            const startedAt = Date.now();
+            while (pageActive.current) {
+                await new Promise((resolve) => setTimeout(resolve, 2000));
+                const job = await getJob<Extraction>(job_id);
+                setExtractProgress({done: job.done, total: job.total});
+                if (job.status === "done" && job.result) {
+                    setExtractResult({doc, data: job.result});
+                    break;
+                }
+                if (job.status === "failed") {
+                    throw new Error(job.error || "Extraction failed");
+                }
+                if (Date.now() - startedAt > 15 * 60 * 1000) {
+                    throw new Error("Extraction is taking too long. Please try again.");
+                }
+            }
         } catch (err) {
             setUploadError(err instanceof Error ? err.message : "Extraction failed");
         } finally {
             setExtractingId(null);
+            setExtractProgress(null);
         }
     }
 
@@ -257,6 +285,10 @@ export default function CollectionDetailPage() {
 
     if (error) return <p className="text-danger">{error}</p>;
     if (!collection) return <p className="text-muted">Loading...</p>;
+    const extractPercent =
+    extractProgress && extractProgress.total > 0
+        ? Math.round((extractProgress.done / extractProgress.total) * 100)
+        : 0;
 
     return (
         <div>
@@ -364,6 +396,21 @@ export default function CollectionDetailPage() {
                                 v{doc.version_number} ·{" "}
                                 {new Date(doc.created_at).toLocaleDateString()}
                             </p>
+                            {extractingId === doc.id && (
+                                <div className="mt-2 flex items-center gap-2">
+                                    <div className="h-1.5 w-48 overflow-hidden rounded-full bg-muted/30">
+                                        <div
+                                            className={`h-full rounded-full bg-accent transition-all duration-500 ${
+                                                extractPercent === 0 ? "animate-pulse" : ""
+                                            }`}
+                                            style={{width: `${Math.max(extractPercent, 6)}%`}}
+                                        />
+                                    </div>
+                                    <span className="text-xs text-muted">
+                                        {extractPercent === 0 ? "Starting..." : `Extracting... ${extractPercent}%`}
+                                    </span>
+                                </div>
+                            )}
                         </div>
                         <div className="flex gap-2">
                             <Button
@@ -387,14 +434,12 @@ export default function CollectionDetailPage() {
                             <Button
                                 variant="secondary"
                                 title="Extract tasks, dates and entities"
-                                disabled={extractingId === doc.id}
+                                disabled={extractingId !== null}
                                 onClick={() => handleExtract(doc)}
                             >
                                 <ListChecks size={16}/>
                             </Button>
-                            {extractingId === doc.id && (
-                                <span className="text-xs text-muted self-center">Extracting...</span>
-                            )}
+
                             {!doc.is_indexed && (
                                 <>
                                     <Button
@@ -548,6 +593,19 @@ export default function CollectionDetailPage() {
                             (extractResult.data.analysed_chars / extractResult.data.total_chars) * 100
                         )}
                         %). Items from the rest of the document are not included.
+                    </p>
+                )}
+
+                {extractResult && extractResult.data.sections_failed > 0 && (
+                    <p className="text-xs text-amber-400 mb-4">
+                        {extractResult.data.sections_failed} of {extractResult.data.sections_total} sections
+                        could not be read, so some items may be missing.
+                    </p>
+                )}
+
+                {extractResult?.data.items_truncated && (
+                    <p className="text-xs text-amber-400 mb-4">
+                        More than 100 items were found in at least one list. Only the first 100 of each are shown.
                     </p>
                 )}
 
