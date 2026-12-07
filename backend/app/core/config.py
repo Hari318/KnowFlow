@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     llm_extract_model: str = "claude-haiku-4-5-20251001"  # cheap; forced tool schema keeps output structured
     extract_max_input_chars: int = 120_000  # only this much of a document is analysed
 
+    extract_window_chars: int = 20_000   # size of one section sent to the AI
+    extract_max_windows: int = 40        # safety cap: at most ~1.2M characters per document
+    extract_workers: int = 4             # sections processed at the same time
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

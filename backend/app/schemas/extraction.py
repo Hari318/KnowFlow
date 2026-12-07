@@ -40,3 +40,9 @@ class ExtractionOut(ExtractionResult):
     truncated: bool = False  # True if only the first part of a long document was analysed
     analysed_chars: int = 0
     total_chars: int = 0
+    sections_total: int = 1
+    sections_failed: int = 0
+    items_truncated: bool = False
+
+class JobStarted(BaseModel):
+    job_id: str

@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, status, BackgroundTasks
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -35,10 +35,11 @@ from app.services.embeddings import EmbeddingProvider, get_embedding_provider
 from app.core.config import settings
 from app.services.rate_limit import check_rate_limit
 from app.api.ai_guard import (require_ai_access, ai_block_reason)
-from pydantic import ValidationError
 
-from app.schemas.extraction import ExtractionOut, ExtractionResult
-from app.services.extraction import extraction_to_markdown
+from app.schemas.extraction import ExtractionOut, JobStarted
+from app.services.extraction import extraction_to_markdown, extract_full_document
+from app.db.database import SessionLocal
+from app.services.jobs import create_job, update_job
 
 router = APIRouter(
     prefix="/workspaces/{workspace_id}/collections/{collection_id}/documents",
@@ -110,6 +111,42 @@ def _read_document_text(document: Document, storage: StorageBackend) -> str:
             detail="No extractable text found in this document",
         )
     return text
+
+def run_extraction_job(job_id: str, document_id, document_name: str, llm, storage) -> None:
+    # The request's DB session is closed once the reply is sent, so open our own.
+    db = SessionLocal()
+    try:
+        update_job(job_id, status="running")
+        document = db.get(Document, document_id)
+        if document is None:
+            raise RuntimeError("The document no longer exists.")
+        text = _read_document_text(document, storage)
+
+        full = extract_full_document(
+            text,
+            llm,
+            on_progress=lambda done, total: update_job(job_id, done=done, total=total),
+        )
+        out = ExtractionOut(
+            **full.result.model_dump(),
+            markdown=extraction_to_markdown(document_name, full.result),
+            truncated=full.truncated,
+            analysed_chars=full.analysed_chars,
+            total_chars=len(text),
+            sections_total=full.sections_total,
+            sections_failed=full.sections_failed,
+            items_truncated=full.items_truncated,
+        )
+        update_job(job_id, status="done", result=out.model_dump(mode="json"))
+    except HTTPException as e:       # e.g. "no readable text" from _read_document_text
+        update_job(job_id, status="failed", error=str(e.detail))
+    except RuntimeError as e:
+        update_job(job_id, status="failed", error=str(e))
+    except Exception:
+        logger.exception("Extraction job %s crashed", job_id)
+        update_job(job_id, status="failed", error="Extraction failed unexpectedly. Please try again.")
+    finally:
+        db.close()
 
 @router.post("", response_model=DocumentOut, status_code=status.HTTP_201_CREATED)
 async def upload_document(
@@ -475,13 +512,15 @@ def ingest_document(
 
 @router.post(
     "/{document_id}/extract",
-    response_model=ExtractionOut,
+    response_model=JobStarted,
+    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_ai_access)],
 )
 def extract_document(
     workspace_id: uuid.UUID,
     collection_id: uuid.UUID,
     document_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage_backend),
@@ -489,32 +528,14 @@ def extract_document(
     llm: LLMProvider = Depends(get_llm_provider),
 ):
     get_owned_collection(workspace_id, collection_id, current_user, db)
-    check_rate_limit("extract", str(current_user.id), 20, 3600)
+    check_rate_limit("extract", str(current_user.id), 5, 3600)
 
     document = repo.get_by_id(document_id)
     if document is None or document.collection_id != collection_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
 
-    text = _read_document_text(document, storage)
-
-    try:
-        raw = llm.extract_structured(text)
-    except RuntimeError as e:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
-
-    try:
-        result = ExtractionResult.model_validate(raw)
-    except ValidationError:
-        logger.warning("Extraction result failed validation for document %s", document.id)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="The AI returned an unreadable result. Please try again.",
-        )
-
-    return ExtractionOut(
-        **result.model_dump(),
-        markdown=extraction_to_markdown(document.name, result),
-        truncated=len(text) > settings.extract_max_input_chars,
-        analysed_chars=min(len(text), settings.extract_max_input_chars),
-        total_chars=len(text),
+    job_id = create_job("extract", str(current_user.id))
+    background_tasks.add_task(
+        run_extraction_job, job_id, document.id, document.name, llm, storage
     )
+    return JobStarted(job_id=job_id)
