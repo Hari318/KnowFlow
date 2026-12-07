@@ -70,6 +70,22 @@ def get_note(
 
     return note
 
+@router.post("/{note_id}/seen", status_code=status.HTTP_204_NO_CONTENT)
+def mark_note_seen(
+    workspace_id: uuid.UUID,
+    note_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    get_workspace_or_404(workspace_id, current_user, db)
+
+    note = db.get(Note, note_id)
+    if note is None or note.workspace_id != workspace_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+
+    if note.badge is not None:
+        note.badge = None
+        db.commit()
 
 @router.put("/{note_id}", response_model=NoteOut)
 def update_note(

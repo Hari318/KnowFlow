@@ -14,7 +14,7 @@ import { useWorkspaces } from "@/lib/workspaces-context";
 import { listMembers, Member } from "@/lib/members";
 import { useApp } from "@/lib/app-context";
 import { WorkspaceMembers } from "@/components/WorkspaceMembers";
-import {MessagesSquare, Pencil, Trash2} from "lucide-react";
+import {MessagesSquare, Pencil, Trash2, ListChecks} from "lucide-react";
 
 export default function WorkspaceDetailPage() {
   const { workspaceId } = useParams<{ workspaceId: string }>();
@@ -197,6 +197,15 @@ export default function WorkspaceDetailPage() {
             <div className="flex items-start justify-between">
               <div className="min-w-0">
                 <h3 className="font-medium text-foreground truncate">{n.title || "Untitled"}</h3>
+                {n.badge && (
+                    <span
+                        title={n.badge}
+                        className="mt-1 inline-flex max-w-full items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-400"
+                    >
+                    <ListChecks size={12} className="shrink-0"/>
+                    <span className="truncate">{n.badge}</span>
+                  </span>
+                )}
                 <p className="text-sm text-muted mt-1 line-clamp-2">{n.content}</p>
               </div>
               <Button

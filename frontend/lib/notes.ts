@@ -6,6 +6,7 @@ export interface Note {
   user_id: string;
   title: string;
   content: string;
+  badge: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -39,5 +40,11 @@ export function updateNote(
 export function deleteNote(workspaceId: string, noteId: string) {
   return apiFetch<void>(`/workspaces/${workspaceId}/notes/${noteId}`, {
     method: "DELETE",
+  });
+}
+
+export function markNoteSeen(workspaceId: string, noteId: string) {
+  return apiFetch<void>(`/workspaces/${workspaceId}/notes/${noteId}/seen`, {
+    method: "POST",
   });
 }

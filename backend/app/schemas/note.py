@@ -22,6 +22,7 @@ class NoteOut(BaseModel):
     user_id: uuid.UUID
     title: str
     content: str
+    badge: str | None = None
     created_at: datetime
     updated_at: datetime
 
