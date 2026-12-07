@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { getNote, updateNote } from "@/lib/notes";
+import { getNote, updateNote, markNoteSeen } from "@/lib/notes";
 
 export default function NoteEditorPage() {
   const {workspaceId, noteId} = useParams<{ workspaceId: string; noteId: string }>();
@@ -21,6 +21,18 @@ export default function NoteEditorPage() {
       setTitle(n.title);
       setContent(n.content);
       setLoading(false);
+    });
+  }, [workspaceId, noteId]);
+
+  useEffect(() => {
+    getNote(workspaceId, noteId).then((n) => {
+      setTitle(n.title);
+      setContent(n.content);
+      setLoading(false);
+      if (n.badge) {
+        markNoteSeen(workspaceId, noteId).catch(() => {
+        }); // clear the "new" tag; harmless if it fails
+      }
     });
   }, [workspaceId, noteId]);
 
