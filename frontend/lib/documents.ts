@@ -126,7 +126,7 @@ export function getVersionDownloadUrl(
 }
 
 export function ingestDocument(workspaceId: string, collectionId: string, documentId: string) {
-  return apiFetch<{ chunks_created: number }>(
+  return apiFetch<{ job_id: string }>(
     `/workspaces/${workspaceId}/collections/${collectionId}/documents/${documentId}/ingest`,
     { method: "POST" }
   );

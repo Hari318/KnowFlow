@@ -42,6 +42,7 @@ from app.db.database import SessionLocal
 from app.services.jobs import create_job, update_job
 from app.models.note import Note
 from app.models.collection import Collection
+from collections.abc import Callable
 
 router = APIRouter(
     prefix="/workspaces/{workspace_id}/collections/{collection_id}/documents",
@@ -64,6 +65,7 @@ def _index_document(
     file_bytes: bytes,
     chunk_repo: DocumentChunkRepository,
     embeddings: EmbeddingProvider,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
     """Extract text, chunk, embed and store chunks. Replaces existing chunks.
     Raises ValueError (nothing readable) or RuntimeError (embedding provider)."""
@@ -87,7 +89,15 @@ def _index_document(
     if not chunks_text:
         raise ValueError("Document produced no chunks")
 
-    vectors = embeddings.embed_documents(chunks_text)
+    total = len(chunks_text)
+    vectors: list = []
+    if on_progress:
+        on_progress(0, total)
+    for start in range(0, total, settings.index_batch_size):
+        batch = chunks_text[start : start + settings.index_batch_size]
+        vectors.extend(embeddings.embed_documents(batch))
+        if on_progress:
+            on_progress(len(vectors), total)
 
     chunk_repo.delete_for_document(document.id)
     chunk_repo.create_many(
@@ -96,7 +106,7 @@ def _index_document(
             for i, (c, vec) in enumerate(zip(chunks_text, vectors))
         ]
     )
-    return len(chunks_text)
+    return total
 
 def _read_document_text(document: Document, storage: StorageBackend) -> str:
     import httpx
@@ -178,6 +188,35 @@ def run_extraction_job(
     finally:
         db.close()
 
+def run_index_job(job_id: str, document_id, storage, embeddings) -> None:
+    db = SessionLocal()
+    try:
+        update_job(job_id, status="running")
+        document = db.get(Document, document_id)
+        if document is None:
+            raise RuntimeError("The document no longer exists.")
+
+        import httpx
+
+        response = httpx.get(storage.download_url(document.storage_key), timeout=120)
+        response.raise_for_status()
+
+        chunks_created = _index_document(
+            document,
+            response.content,
+            get_document_chunk_repository(db),
+            embeddings,
+            on_progress=lambda done, total: update_job(job_id, done=done, total=total),
+        )
+        update_job(job_id, status="done", result={"chunks_created": chunks_created})
+    except (ValueError, RuntimeError) as e:
+        update_job(job_id, status="failed", error=str(e))
+    except Exception:
+        logger.exception("Index job %s crashed", job_id)
+        update_job(job_id, status="failed", error="Indexing failed unexpectedly. Please try again.")
+    finally:
+        db.close()
+
 @router.post("", response_model=DocumentOut, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     workspace_id: uuid.UUID,
@@ -237,7 +276,7 @@ async def upload_document(
 
     created = repo.create(document)
 
-    if ai_block_reason(current_user) is None:
+    if ai_block_reason(current_user) is None and len(file_bytes) <= settings.auto_index_max_bytes:
         try:
             _index_document(created, file_bytes, chunk_repo, embeddings)
         except (ValueError, RuntimeError) as e:
@@ -404,14 +443,17 @@ async def replace_document(
     db.commit()
     db.refresh(document)
 
-    if ai_block_reason(current_user) is None:
+    if ai_block_reason(current_user) is None and len(file_bytes) <= settings.auto_index_max_bytes:
         try:
             _index_document(document, file_bytes, chunk_repo, embeddings)
         except (ValueError, RuntimeError) as e:
-            # Old chunks describe the previous file, so drop them rather than serve stale answers.
             chunk_repo.delete_for_document(document.id)
             db.commit()
             logger.warning("Re-indexing failed for document %s: %s", document.id, e)
+    else:
+        # Not auto-indexed (large file or AI unavailable): drop stale chunks so answers aren't outdated.
+        chunk_repo.delete_for_document(document.id)
+        db.commit()
 
     return document
 
@@ -506,16 +548,21 @@ def summarize_document(
 
     return document
 
-@router.post("/{document_id}/ingest", dependencies=[Depends(require_ai_access)])
+@router.post(
+    "/{document_id}/ingest",
+    response_model=JobStarted,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_ai_access)],
+)
 def ingest_document(
     workspace_id: uuid.UUID,
     collection_id: uuid.UUID,
     document_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage_backend),
     repo: DocumentRepository = Depends(_get_repo),
-    chunk_repo: DocumentChunkRepository = Depends(_get_chunk_repo),
     embeddings: EmbeddingProvider = Depends(get_embedding_provider),
 ):
     get_owned_collection(workspace_id, collection_id, current_user, db)
@@ -524,21 +571,9 @@ def ingest_document(
     if document is None or document.collection_id != collection_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
 
-    download_url = storage.download_url(document.storage_key)
-
-    import httpx
-    response = httpx.get(download_url, timeout=30)
-    response.raise_for_status()
-    file_bytes = response.content
-
-    try:
-        chunks_created = _index_document(document, file_bytes, chunk_repo, embeddings)
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-    except RuntimeError as e:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
-
-    return {"chunks_created": chunks_created}
+    job_id = create_job("index", str(current_user.id))
+    background_tasks.add_task(run_index_job, job_id, document.id, storage, embeddings)
+    return JobStarted(job_id=job_id)
 
 @router.post(
     "/{document_id}/extract",
