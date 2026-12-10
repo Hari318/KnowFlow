@@ -11,7 +11,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 
 engine = create_engine(
     DATABASE_URL,
-    echo=False,
+    echo=os.getenv("SQL_ECHO", "false").lower() == "true",
 )
 
 @event.listens_for(engine, "connect")
