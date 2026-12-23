@@ -43,6 +43,9 @@ from app.services.jobs import create_job, update_job
 from app.models.note import Note
 from app.models.collection import Collection
 from collections.abc import Callable
+from app.schemas.comparison import CompareRequest, ComparisonResult
+from app.services.comparison import comparison_to_markdown, normalize_comparison
+from pydantic import ValidationError
 
 router = APIRouter(
     prefix="/workspaces/{workspace_id}/collections/{collection_id}/documents",
@@ -214,6 +217,77 @@ def run_index_job(job_id: str, document_id, storage, embeddings) -> None:
     except Exception:
         logger.exception("Index job %s crashed", job_id)
         update_job(job_id, status="failed", error="Indexing failed unexpectedly. Please try again.")
+    finally:
+        db.close()
+
+def run_compare_job(
+    job_id: str,
+    first_id,
+    second_id,
+    collection_id,
+    workspace_id,
+    user_id,
+    llm,
+    storage,
+) -> None:
+    db = SessionLocal()
+    try:
+        update_job(job_id, status="running", done=0, total=3)
+        first = db.get(Document, first_id)
+        second = db.get(Document, second_id)
+        if first is None or second is None:
+            raise RuntimeError("One of the documents no longer exists.")
+
+        first_text = _read_document_text(first, storage)
+        update_job(job_id, done=1)
+        second_text = _read_document_text(second, storage)
+        update_job(job_id, done=2)
+
+        limit = settings.compare_max_chars_per_doc
+        warnings: list[str] = []
+        for name, text in ((first.name, first_text), (second.name, second_text)):
+            if len(text) > limit:
+                warnings.append(
+                    f'Only the first {limit:,} of {len(text):,} characters of "{name}" were compared.'
+                )
+
+        raw = llm.compare_documents(first.name, first_text[:limit], second.name, second_text[:limit])
+        data, dropped = normalize_comparison(raw)
+        if dropped:
+            warnings.append(
+                "Some parts of this comparison could not be read, so it may be incomplete."
+            )
+        result = ComparisonResult.model_validate(data)
+
+        collection = db.get(Collection, collection_id)
+        collection_name = collection.name if collection else "a collection"
+
+        note = Note(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            title=f"Comparison: {first.name} vs {second.name}"[:255],
+            content=comparison_to_markdown(first.name, second.name, result, warnings),
+            badge=f"Comparison of {first.name} and {second.name} from {collection_name}"[:255],
+        )
+        db.add(note)
+        db.commit()
+        db.refresh(note)
+
+        update_job(job_id, status="done", done=3, result={"note_id": str(note.id), "title": note.title})
+    except HTTPException as e:
+        update_job(job_id, status="failed", error=str(e.detail))
+    except ValidationError as e:
+        logger.warning(
+            "Comparison result failed validation (job %s): %s",
+            job_id,
+            [(err["loc"], err["type"]) for err in e.errors()[:5]],
+        )
+        update_job(job_id, status="failed", error="The AI returned an unreadable result. Please try again.")
+    except RuntimeError as e:
+        update_job(job_id, status="failed", error=str(e))
+    except Exception:
+        logger.exception("Compare job %s crashed", job_id)
+        update_job(job_id, status="failed", error="Comparison failed unexpectedly. Please try again.")
     finally:
         db.close()
 
@@ -605,6 +679,49 @@ def extract_document(
         job_id,
         document.id,
         document.name,
+        collection_id,
+        workspace_id,
+        current_user.id,
+        llm,
+        storage,
+    )
+    return JobStarted(job_id=job_id)
+
+@router.post(
+    "/compare",
+    response_model=JobStarted,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_ai_access)],
+)
+def compare_documents(
+    workspace_id: uuid.UUID,
+    collection_id: uuid.UUID,
+    payload: CompareRequest,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_backend),
+    repo: DocumentRepository = Depends(_get_repo),
+    llm: LLMProvider = Depends(get_llm_provider),
+):
+    get_owned_collection(workspace_id, collection_id, current_user, db)
+    check_rate_limit("compare", str(current_user.id), 5, 3600)
+
+    first_id, second_id = payload.document_ids
+    if first_id == second_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Pick two different documents")
+
+    for doc_id in (first_id, second_id):
+        doc = repo.get_by_id(doc_id)
+        if doc is None or doc.collection_id != collection_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+
+    job_id = create_job("compare", str(current_user.id))
+    background_tasks.add_task(
+        run_compare_job,
+        job_id,
+        first_id,
+        second_id,
         collection_id,
         workspace_id,
         current_user.id,
