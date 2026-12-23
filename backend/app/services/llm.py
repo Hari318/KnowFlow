@@ -94,6 +94,61 @@ EXTRACT_TOOL = {
     },
 }
 
+COMPARE_SYSTEM_PROMPT = """You compare two documents, A and B, and record the result by calling the tool.
+
+Rules:
+- Use only what the documents say. Never guess or add outside knowledge.
+- Be specific: name the section, figure, date or amount concerned. Don't copy long passages.
+- overview: 2-3 sentences on how the two relate (for example, two versions of the same contract, or two unrelated texts). If they are unrelated, say so and keep the other lists short.
+- conflicts: only direct contradictions (a different amount, date, deadline, obligation or fact about the same thing). Leave empty if there are none.
+- differences: the same topic treated differently. Say what each document says.
+- similarities: points both documents cover or agree on.
+- only_in_first / only_in_second: significant topics that only one document covers.
+- At most 25 items per list. Plain language.
+- Every list must be a real JSON array, never a string that contains JSON. Never add fields that are not in the tool schema."""
+
+COMPARE_TOOL = {
+    "name": "record_comparison",
+    "description": "Record the comparison of document A and document B.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "overview": {"type": "string"},
+            "similarities": {"type": "array", "items": {"type": "string"}},
+            "differences": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "topic": {"type": "string"},
+                        "in_first": {"type": "string"},
+                        "in_second": {"type": "string"},
+                    },
+                    "required": ["topic", "in_first", "in_second"],
+                },
+            },
+            "conflicts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "topic": {"type": "string"},
+                        "first_says": {"type": "string"},
+                        "second_says": {"type": "string"},
+                    },
+                    "required": ["topic", "first_says", "second_says"],
+                },
+            },
+            "only_in_first": {"type": "array", "items": {"type": "string"}},
+            "only_in_second": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": [
+            "overview", "similarities", "differences",
+            "conflicts", "only_in_first", "only_in_second",
+        ],
+    },
+}
+
 class LLMProvider(Protocol):
     def summarize(self, text: str) -> str: ...
     def condense_question(self, history: list[dict], question: str) -> str: ...
@@ -101,6 +156,9 @@ class LLMProvider(Protocol):
             self, question: str, context_chunks: list[dict] | list[str], history: list[dict] | None = None
     ) -> str: ...
     def extract_structured(self, text: str) -> dict: ...
+    def compare_documents(
+        self, first_name: str, first_text: str, second_name: str, second_text: str
+    ) -> dict: ...
 
 class AnthropicLLMProvider:
     def __init__(self) -> None:
@@ -220,7 +278,7 @@ class AnthropicLLMProvider:
                 ],
             )
         except anthropic.APIError as e:
-            logger.error("Anthropic extraction call failed: %s", e)
+            logger.warning("Anthropic extraction call failed: %s", e)
             raise RuntimeError(
                 "The AI service is temporarily unavailable. Please try again later."
             ) from e
@@ -233,6 +291,44 @@ class AnthropicLLMProvider:
             if block.type == "tool_use":
                 return block.input
         raise RuntimeError("The AI returned an unexpected response. Please try again.")
+
+    def compare_documents(
+        self, first_name: str, first_text: str, second_name: str, second_text: str
+    ) -> dict:
+        if self._client is None:
+            raise RuntimeError("AI features are not configured.")
+        try:
+            response = self._client.messages.create(
+                model=settings.llm_compare_model,
+                max_tokens=6000,
+                timeout=180.0,
+                system=COMPARE_SYSTEM_PROMPT,
+                tools=[COMPARE_TOOL],
+                tool_choice={"type": "auto"},
+                messages=[
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Document A: {first_name}\n\n{first_text}\n\n"
+                            f"=====\n\nDocument B: {second_name}\n\n{second_text}\n\n"
+                            "Record your comparison by calling the record_comparison tool."
+                        ),
+                    }
+                ],
+            )
+        except anthropic.APIError as e:
+            # use the same logging/wrapping as extract_structured
+            logger.warning("Anthropic comparison call failed: %s", e)
+            raise RuntimeError(
+                "The AI service is temporarily unavailable. Please try again later."
+            ) from e
+
+        if response.stop_reason == "max_tokens":
+            raise RuntimeError("The comparison was too long to produce in one go. Try shorter documents.")
+        for block in response.content:
+            if block.type == "tool_use":
+                return block.input
+        raise RuntimeError("The AI returned no comparison. Please try again.")
 
 _llm_provider: LLMProvider = AnthropicLLMProvider()
 
