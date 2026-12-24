@@ -169,3 +169,10 @@ export function extractDocument(workspaceId: string, collectionId: string, docum
     { method: "POST" }
   );
 }
+
+export function compareDocuments(workspaceId: string, collectionId: string, documentIds: string[]) {
+  return apiFetch<{ job_id: string }>(
+    `/workspaces/${workspaceId}/collections/${collectionId}/documents/compare`,
+    { method: "POST", body: JSON.stringify({ document_ids: documentIds }) }
+  );
+}
