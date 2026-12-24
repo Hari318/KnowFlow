@@ -21,7 +21,7 @@ import {Input} from "@/components/Input";
 import {Modal} from "@/components/Modal";
 import {Eye, Download, Pencil, RefreshCw, Sparkles, History, MessageSquare, Trash2, Database, CheckCircle2, ListChecks} from "lucide-react";
 import {summarizeDocument, ingestDocument} from "@/lib/documents";
-import {extractDocument} from "@/lib/documents";
+import {extractDocument, compareDocuments} from "@/lib/documents";
 import {waitForJob} from "@/lib/jobs";
 import {JobProgress} from "@/components/JobProgress";
 
@@ -62,6 +62,10 @@ export default function CollectionDetailPage() {
     const pageActive = useRef(true);
 
     const [extractNotice, setExtractNotice] = useState<{ noteId: string; docName: string } | null>(null);
+    const [selectedIds, setSelectedIds] = useState<string[]>([]);
+    const [comparing, setComparing] = useState(false);
+    const [compareProgress, setCompareProgress] = useState<{ done: number; total: number } | null>(null);
+    const [compareNotice, setCompareNotice] = useState<{ noteId: string; text: string } | null>(null);
 
     useEffect(() => {
         pageActive.current = true;
@@ -248,6 +252,49 @@ export default function CollectionDetailPage() {
         }
     }
 
+    function toggleSelected(id: string) {
+        setSelectedIds((prev) =>
+            prev.includes(id)
+                ? prev.filter((x) => x !== id)
+                : prev.length < 2
+                    ? [...prev, id]
+                    : prev
+        );
+    }
+
+    async function handleCompare() {
+        if (selectedIds.length !== 2) return;
+        const names = selectedIds.map((id) => documents.find((d) => d.id === id)?.name ?? "document");
+        setUploadError(null);
+        setCompareNotice(null);
+        setComparing(true);
+        setCompareProgress({done: 0, total: 0});
+        try {
+            const {job_id} = await compareDocuments(workspaceId, collectionId, selectedIds);
+            const result = await waitForJob<{ note_id: string }>(
+                job_id,
+                (done, total) => setCompareProgress({done, total}),
+                () => pageActive.current
+            );
+            if (result) {
+                setCompareNotice({
+                    noteId: result.note_id,
+                    text: `Comparison of "${names[0]}" and "${names[1]}" saved to your notes.`,
+                });
+                setSelectedIds([]);
+            }
+        } catch (err) {
+            if (pageActive.current) {
+                setUploadError(err instanceof Error ? err.message : "Comparison failed");
+            }
+        } finally {
+            if (pageActive.current) {
+                setComparing(false);
+                setCompareProgress(null);
+            }
+        }
+    }
+
     async function handleIndex(doc: Document) {
         setUploadError(null);
         setIndexMessage(null);
@@ -281,6 +328,10 @@ export default function CollectionDetailPage() {
     const extractPercent =
     extractProgress && extractProgress.total > 0
         ? Math.round((extractProgress.done / extractProgress.total) * 100)
+        : 0;
+    const comparePercent =
+    compareProgress && compareProgress.total > 0
+        ? Math.round((compareProgress.done / compareProgress.total) * 100)
         : 0;
     const indexPercent =
     indexProgress && indexProgress.total > 0
@@ -371,6 +422,17 @@ export default function CollectionDetailPage() {
                     </Link>
                 </p>
             )}
+            {compareNotice && (
+                <p className="text-xs text-accent mb-4">
+                    {compareNotice.text}{" "}
+                    <Link
+                        href={`/dashboard/${workspaceId}/notes/${compareNotice.noteId}`}
+                        className="underline"
+                    >
+                        Open note
+                    </Link>
+                </p>
+            )}
             <Input
                 type="text"
                 placeholder="Search documents..."
@@ -378,6 +440,36 @@ export default function CollectionDetailPage() {
                 onChange={(e) => setSearch(e.target.value)}
                 className="mb-4"
             />
+            {selectedIds.length > 0 && (
+                <div className="mb-3 rounded-lg border border-accent/40 bg-accent/10 px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-3">
+            <span className="text-sm text-foreground">
+                {selectedIds.length === 2
+                    ? "2 documents selected"
+                    : "Select one more document to compare"}
+            </span>
+                        <Button disabled={selectedIds.length !== 2 || comparing} onClick={handleCompare}>
+                            Compare
+                        </Button>
+                        <Button
+                            variant="secondary"
+                            disabled={comparing}
+                            onClick={() => setSelectedIds([])}
+                        >
+                            Clear
+                        </Button>
+                    </div>
+                    {comparing && (
+                        <JobProgress
+                            percent={comparePercent}
+                            label={
+                                (comparePercent === 0 ? "Starting..." : `Comparing... ${comparePercent}%`) +
+                                " · you can leave this page, the result will appear in your notes"
+                            }
+                        />
+                    )}
+                </div>
+            )}
             <div className="flex flex-col gap-3">
                 {documents.map((doc) => (
                     <Card
@@ -386,39 +478,51 @@ export default function CollectionDetailPage() {
                             doc.is_indexed ? "ring-1 ring-emerald-500/60" : ""
                         }`}
                     >
-                        <div>
-                            <div className="flex items-center gap-2">
-                                <h3 className="font-medium text-foreground">{doc.name}</h3>
-                                {doc.is_indexed && (
-                                    <span
-                                        title="Indexed — Ask AI can answer from this document"
-                                        className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-400"
-                                    >
+                        <div className="flex items-start gap-3">
+                            {documents.length >= 2 && (
+                                <input
+                                    type="checkbox"
+                                    title="Select to compare"
+                                    className="mt-1 h-4 w-4 cursor-pointer accent-accent"
+                                    checked={selectedIds.includes(doc.id)}
+                                    disabled={comparing || (!selectedIds.includes(doc.id) && selectedIds.length >= 2)}
+                                    onChange={() => toggleSelected(doc.id)}
+                                />
+                            )}
+                            <div>
+                                <div className="flex items-center gap-2">
+                                    <h3 className="font-medium text-foreground">{doc.name}</h3>
+                                    {doc.is_indexed && (
+                                        <span
+                                            title="Indexed — Ask AI can answer from this document"
+                                            className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-400"
+                                        >
                                         <CheckCircle2 size={12}/>
                                             AI ready
                                     </span>
+                                    )}
+                                </div>
+                                <p className="text-xs text-muted mt-1">
+                                    {doc.file_type.toUpperCase()} · {formatFileSize(doc.file_size)} ·
+                                    v{doc.version_number} ·{" "}
+                                    {new Date(doc.created_at).toLocaleDateString()}
+                                </p>
+                                {extractingId === doc.id && (
+                                    <JobProgress
+                                        percent={extractPercent}
+                                        label={
+                                            (extractPercent === 0 ? "Starting..." : `Extracting... ${extractPercent}%`) +
+                                            " · you can leave this page, the result will appear in your notes"
+                                        }
+                                    />
+                                )}
+                                {indexingId === doc.id && (
+                                    <JobProgress
+                                        percent={indexPercent}
+                                        label={indexPercent === 0 ? "Starting..." : `Indexing... ${indexPercent}%`}
+                                    />
                                 )}
                             </div>
-                            <p className="text-xs text-muted mt-1">
-                                {doc.file_type.toUpperCase()} · {formatFileSize(doc.file_size)} ·
-                                v{doc.version_number} ·{" "}
-                                {new Date(doc.created_at).toLocaleDateString()}
-                            </p>
-                            {extractingId === doc.id && (
-                                <JobProgress
-                                    percent={extractPercent}
-                                    label={
-                                        (extractPercent === 0 ? "Starting..." : `Extracting... ${extractPercent}%`) +
-                                        " · you can leave this page, the result will appear in your notes"
-                                    }
-                                />
-                            )}
-                            {indexingId === doc.id && (
-                                <JobProgress
-                                    percent={indexPercent}
-                                    label={indexPercent === 0 ? "Starting..." : `Indexing... ${indexPercent}%`}
-                                />
-                            )}
                         </div>
                         <div className="flex gap-2">
                             <Button
