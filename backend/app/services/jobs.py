@@ -62,6 +62,7 @@ def create_job(kind: str, user_id: str) -> str:
             "total": 0,              # sections in total
             "result": None,
             "error": None,
+            "message": None,         # e.g. "Searching: payment terms"
         }
     )
     return job_id

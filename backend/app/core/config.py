@@ -62,6 +62,12 @@ class Settings(BaseSettings):
     llm_compare_model: str = "claude-sonnet-5-5"
     compare_max_chars_per_doc: int = 60_000
 
+    llm_agent_model: str = "claude-sonnet-5-5"
+    agent_max_steps: int = 8
+    agent_token_budget: int = 120_000
+    agent_tool_result_chars: int = 6_000
+    research_limit_per_hour: int = 3
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
