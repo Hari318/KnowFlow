@@ -17,6 +17,7 @@ class JobOut(BaseModel):
     total: int
     result: Any | None = None
     error: str | None = None
+    message: str | None = None
 
 
 @router.get("/{job_id}", response_model=JobOut)

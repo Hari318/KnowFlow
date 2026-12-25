@@ -161,6 +161,7 @@ class LLMProvider(Protocol):
     def compare_documents(
         self, first_name: str, first_text: str, second_name: str, second_text: str
     ) -> dict: ...
+    def agent_step(self, system: str, messages: list, tools: list[dict]): ...
 
 class AnthropicLLMProvider:
     def __init__(self) -> None:
@@ -342,6 +343,27 @@ class AnthropicLLMProvider:
             if block.type == "tool_use":
                 return block.input
         raise RuntimeError("The AI returned no comparison. Please try again.")
+
+    def agent_step(self, system: str, messages: list, tools: list[dict]):
+        """One turn of the research agent. Returns the raw response (content, stop_reason, usage)."""
+        if self._client is None:
+            raise RuntimeError("This feature is unavailable: ANTHROPIC_API_KEY is not configured.")
+        try:
+            return self._create(
+                "agent",
+                model=settings.llm_agent_model,
+                max_tokens=6000,
+                timeout=180.0,
+                system=system,
+                tools=tools,
+                tool_choice={"type": "auto"},
+                messages=messages,
+            )
+        except anthropic.APIError as e:
+            logger.warning("Anthropic agent call failed: %s", e)
+            raise RuntimeError(
+                "The AI service is temporarily unavailable. Please try again later."
+            ) from e
 
 _llm_provider: LLMProvider = AnthropicLLMProvider()
 
