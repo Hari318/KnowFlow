@@ -4,8 +4,10 @@ from typing import Protocol
 
 import anthropic
 import logging
+import time
 
 from app.core.config import settings
+from app.services.usage import record_usage
 
 MAX_INPUT_CHARS = 40_000  # keep prompts within a safe context-window budget
 
@@ -168,6 +170,17 @@ class AnthropicLLMProvider:
             else None
         )
 
+    def _create(self, feature: str, **kwargs):
+        """The single place every AI call goes through, so each one is timed and recorded."""
+        started = time.perf_counter()
+        try:
+            response = self._client.messages.create(**kwargs)
+        except Exception:
+            record_usage(feature, kwargs.get("model", "unknown"), None, started, success=False)
+            raise
+        record_usage(feature, kwargs.get("model", "unknown"), response, started)
+        return response
+
     def summarize(self, text: str) -> str:
         if self._client is None:
             raise RuntimeError(
@@ -177,7 +190,7 @@ class AnthropicLLMProvider:
         truncated = text[:MAX_INPUT_CHARS]
 
         try:
-            message = self._client.messages.create(
+            message = self._create("summarize",
                 model=settings.llm_summary_model,
                 max_tokens=500,
                 messages=[
@@ -206,7 +219,7 @@ class AnthropicLLMProvider:
             raise RuntimeError("This feature is unavailable: ANTHROPIC_API_KEY is not configured.")
         transcript = "\n".join(f"{m['role'].capitalize()}: {m['content']}" for m in history[-4:])
         try:
-            message = self._client.messages.create(
+            message = self._create("condense",
                 model=settings.llm_answer_model,
                 max_tokens=150,
                 messages=[{
@@ -232,7 +245,7 @@ class AnthropicLLMProvider:
         )
 
         try:
-            message = self._client.messages.create(
+            message = self._create("answer",
                 model=settings.llm_answer_model,
                 max_tokens=1500,
                 system=ANSWER_SYSTEM_PROMPT,
@@ -263,7 +276,7 @@ class AnthropicLLMProvider:
             raise RuntimeError("This feature is unavailable: ANTHROPIC_API_KEY is not configured.")
 
         try:
-            message = self._client.messages.create(
+            message = self._create("extract",
                 model=settings.llm_extract_model,
                 max_tokens=6000,
                 timeout=180.0,
@@ -298,7 +311,7 @@ class AnthropicLLMProvider:
         if self._client is None:
             raise RuntimeError("AI features are not configured.")
         try:
-            response = self._client.messages.create(
+            response = self._create("compare",
                 model=settings.llm_compare_model,
                 max_tokens=6000,
                 timeout=180.0,
