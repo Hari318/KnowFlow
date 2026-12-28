@@ -1,7 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
+import {startResearch} from "@/lib/agent";
+import {waitForJob} from "@/lib/jobs";
+import {JobProgress} from "@/components/JobProgress";
 import Link from "next/link";
 import { workspaceService, Workspace } from "@/lib/workspaces";
 import { listCollections, createCollection, Collection } from "@/lib/collections";
@@ -37,6 +40,24 @@ export default function WorkspaceDetailPage() {
   const isOwner = currentUser
     ? members.some((m) => m.user_id === currentUser.id && m.role === "owner")
     : false;
+
+  const [researchTask, setResearchTask] = useState("");
+  const [researching, setResearching] = useState(false);
+  const [researchProgress, setResearchProgress] = useState<{
+    done: number;
+    total: number;
+    message: string | null;
+  } | null>(null);
+  const [researchNotice, setResearchNotice] = useState<{ noteId: string; title: string } | null>(null);
+  const [researchError, setResearchError] = useState<string | null>(null);
+  const pageActive = useRef(true);
+
+  useEffect(() => {
+    pageActive.current = true;
+    return () => {
+      pageActive.current = false;
+    };
+  }, []);
 
   function loadCollections() {
     listCollections(workspaceId)
@@ -96,6 +117,39 @@ export default function WorkspaceDetailPage() {
     router.push(`/dashboard/${workspaceId}/notes/new`);
   }
 
+  async function handleResearch(e: React.FormEvent) {
+    e.preventDefault();
+    const task = researchTask.trim();
+    if (task.length < 5 || researching) return;
+
+    setResearchError(null);
+    setResearchNotice(null);
+    setResearching(true);
+    setResearchProgress({done: 0, total: 0, message: null});
+    try {
+      const {job_id} = await startResearch(workspaceId, task);
+      const result = await waitForJob<{ note_id: string; title: string }>(
+          job_id,
+          (done, total, message) => setResearchProgress({done, total, message: message ?? null}),
+          () => pageActive.current
+      );
+      if (result) {
+        setResearchNotice({noteId: result.note_id, title: result.title});
+        setResearchTask("");
+        loadNotes(); // the new report appears in the notes list below
+      }
+    } catch (err) {
+      if (pageActive.current) {
+        setResearchError(err instanceof Error ? err.message : "Research failed");
+      }
+    } finally {
+      if (pageActive.current) {
+        setResearching(false);
+        setResearchProgress(null);
+      }
+    }
+  }
+
   async function handleDeleteNote(noteId: string) {
     if (!confirm("Delete this note?")) return;
     try {
@@ -105,6 +159,11 @@ export default function WorkspaceDetailPage() {
       setError(err instanceof Error ? err.message : "Delete failed");
     }
   }
+
+  const researchPercent =
+      researchProgress && researchProgress.total > 0
+          ? Math.round((researchProgress.done / researchProgress.total) * 100)
+          : 0;
 
   if (error) return <p className="text-danger">{error}</p>;
   if (!workspace) return <p className="text-muted">Loading...</p>;
@@ -160,6 +219,48 @@ export default function WorkspaceDetailPage() {
             onChanged={loadMembers}
           />
         </div>
+      </Card>
+
+      <Card className="w-full mt-4">
+        <h2 className="text-lg font-medium text-foreground">Research agent</h2>
+        <p className="text-sm text-muted mt-1">
+          Describe a research task. The agent searches your documents and notes, then saves a
+          report as a note.
+        </p>
+        <form onSubmit={handleResearch} className="flex gap-2 mt-3">
+          <div className="flex-1">
+            <Input
+                type="text"
+                placeholder="e.g. Summarise the key risks across my documents"
+                value={researchTask}
+                onChange={(e) => setResearchTask(e.target.value)}
+                maxLength={1000}
+                disabled={researching}
+            />
+          </div>
+          <Button type="submit" disabled={researching || researchTask.trim().length < 5}>
+            {researching ? "Researching..." : "Research"}
+          </Button>
+        </form>
+
+        {researching && researchProgress && (
+            <JobProgress
+                percent={researchPercent}
+                label={`${researchProgress.message ?? "Starting..."} · you can leave this page, the report will appear in your notes`}
+            />
+        )}
+        {researchError && <p className="text-xs text-danger mt-3">{researchError}</p>}
+        {researchNotice && (
+            <p className="text-xs text-accent mt-3">
+              Report saved.{" "}
+              <Link
+                  href={`/dashboard/${workspaceId}/notes/${researchNotice.noteId}`}
+                  className="underline"
+              >
+                Open note
+              </Link>
+            </p>
+        )}
       </Card>
 
       <div className="flex items-center justify-between mt-8 mb-4">
