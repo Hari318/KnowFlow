@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, collections, config, documents, note, rag, workspace_members, workspaces, jobs, agent
+from app.api import auth, collections, config, documents, note, rag, workspace_members, workspaces, jobs, agent, knowledge
 
 app = FastAPI(title="KnowFlow API")
 
@@ -28,6 +28,7 @@ app.include_router(workspace_members.router)
 app.include_router(rag.router)
 app.include_router(jobs.router)
 app.include_router(agent.router)
+app.include_router(knowledge.router)
 
 @app.get("/")
 def root():
